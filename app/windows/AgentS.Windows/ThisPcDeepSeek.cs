@@ -1,0 +1,155 @@
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using AgentS.Core;
+
+namespace AgentS.Windows;
+
+/// <summary>Runs DeepSeek's restricted SDK profile with its tools (This PC's command or a Box's) exposed through a per-turn MCP bridge.</summary>
+internal static class ThisPcDeepSeek
+{
+    public static string RuntimeFolder => Path.Combine(AppIdentity.LocalFolder, "DeepSeekRuntime");
+
+    public static (string Node, string Entry)? Find()
+    {
+        var root = AppIdentity.IsRelease ? RuntimeFolder
+            : Environment.GetEnvironmentVariable("AGENT_S_DSH_RUNTIME") is { Length: > 0 } dev ? dev : RuntimeFolder;
+        var portable = Path.Combine(root, "bin", "node.exe");
+        var node = File.Exists(portable) ? portable : ThisPcRunner.FindExecutable("node.exe", Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs"));
+        var package = Path.Combine(root, "node_modules", "@deepseek-ai", "dsh");
+        if (node is null || !File.Exists(Path.Combine(package, "package.json"))) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(package, "package.json")));
+            if (doc.RootElement.String("version") != HarnessCommand.DeepSeekVersion ||
+                doc.RootElement.Get("bin").String("dsh") is not { } bin) return null;
+            var entry = Path.GetFullPath(Path.Combine(package, bin));
+            return entry.StartsWith(Path.GetFullPath(package) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(entry) ? (node, entry) : null;
+        }
+        catch (Exception error) when (error is IOException or ArgumentException or JsonException) { return null; }
+    }
+
+    public static async IAsyncEnumerable<HarnessEvent> Run((string Node, string Entry) runtime, Conversation owner,
+        string prompt, string? resume, string model, string modelUrl, string key, HostTools tools, string folder,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        if (!Guid.TryParse(owner.Id, out var agentId)) throw new PrivateComputerException("The agent ID is invalid.");
+        var root = Path.Combine(AppIdentity.LocalFolder, folder, agentId.ToString("N"), owner.Provider.ToString());
+        var work = Directory.CreateDirectory(Path.Combine(root, "work")).FullName;
+        var home = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
+        var sessions = Directory.CreateDirectory(Path.Combine(root, "sessions")).FullName;
+        var patch = Path.Combine(home, "tools.patch.yml");
+        var assets = Path.Combine(AppContext.BaseDirectory, "DeepSeekRuntime");
+        File.Copy(Path.Combine(assets, "this-pc.patch.yml"), patch, overwrite: true);
+        File.Copy(Path.Combine(assets, "deepseek-live-text.mjs"), Path.Combine(home, "deepseek-live-text.mjs"), overwrite: true);
+
+        using var tool = new HostToolsBridge(tools, token);
+        tool.Start();
+        var start = ThisPcRpc.StartInfo(runtime.Node, work, home);
+        foreach (var argument in new[] { runtime.Entry, "--profile", "sdk-minimal", "--patch", patch })
+            start.ArgumentList.Add(argument);
+        start.Environment["DSH_HOME"] = home;
+        start.Environment["DSH_AGENTS_HOME"] = home;
+        start.Environment["DSH_TELEMETRY_MODE"] = "DISABLED";
+        start.Environment["AGENT_S_SDK"] = "1";
+        start.Environment["AGENT_S_DSH_SESSIONS"] = sessions;
+        start.Environment["AGENT_S_MODEL"] = model;
+        start.Environment["AGENT_S_MODEL_URL"] = modelUrl + "/v1";
+        start.Environment["AGENT_S_MODEL_TOKEN"] = key;
+        start.Environment["AGENT_S_MODEL_CONTEXT"] = owner.Provider.ContextTokens().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        start.Environment["AGENT_S_MODEL_OUTPUT"] = owner.Provider.MaxOutputTokens().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        start.Environment["AGENT_S_PC_URL"] = $"http://127.0.0.1:{tool.Port}/mcp";
+        start.Environment["AGENT_S_PC_AUTHORIZATION"] = "Bearer " + tool.Token;
+        start.Environment["DSH_SYSTEM_PROMPT"] = tools.Instructions;
+
+        await using var rpc = new ThisPcRpc(start, "DeepSeek");
+        await rpc.Request("initialize", new { cwd = work, provider = "agent-s", model, maxTokens = owner.Provider.MaxOutputTokens() }, token);
+        var sessionId = "session-" + Guid.NewGuid().ToString("D");
+        if (resume?.StartsWith("session-", StringComparison.Ordinal) == true && Guid.TryParse(resume[8..], out _))
+        {
+            await rpc.Request("session/resume", new { sessionId = resume }, token);
+            sessionId = resume;
+        }
+        tool.CanRun = true;
+        var sent = await rpc.Request("session/prompt", new { sessionId, contentBlocks = new[] { new { type = "text", text = prompt } } }, token);
+        var messageId = sent.String("messageId") ?? throw new PrivateComputerException("DeepSeek did not accept the message.");
+        yield return new HarnessStarted(sessionId);
+
+        bool committed = false, streaming = false;
+        string? completion = null;
+        while (true)
+        {
+            var message = await rpc.Next(token);
+            var p = message.Get("params");
+            var method = message.String("method");
+            if (method == "agent_s/stream")
+            {
+                switch (p.String("type"))
+                {
+                    case "ready":
+                        streaming = true;
+                        break;
+                    case "delta" when committed && p.String("id") is { Length: > 0 } deltaId && p.String("text") is { Length: > 0 } delta:
+                        yield return new HarnessTextDelta(deltaId, delta);
+                        break;
+                    case "snapshot" when committed && p.String("id") is { Length: > 0 } snapshotId && p.String("text") is { } snapshot:
+                        yield return new HarnessTextSnapshot(snapshotId, snapshot);
+                        break;
+                }
+                continue;
+            }
+            if (p.String("sessionId") != sessionId) continue;
+            if (method == "session.status" && p.String("status") == "idle" && committed && completion is not null)
+            {
+                tool.CanRun = false;
+                bool success = completion == "completed";
+                yield return new HarnessFinished(success ? null : "The DeepSeek turn did not complete. Check the selected model and provider.", !success);
+                yield break;
+            }
+            if (method != "session.event") continue;
+            var item = p.Get("event");
+            var data = item.Get("data");
+            switch (item.String("type"))
+            {
+                case "user/message" when data.String("id") == messageId:
+                    committed = true;
+                    break;
+                case "turn/end" when committed:
+                    completion = data.Get("reason").String("kind") ?? "unknown";
+                    break;
+                case "assistant/message" when committed && data.Get("message").Get("content") is { ValueKind: JsonValueKind.Array } blocks:
+                    if (!streaming)
+                        foreach (var block in blocks.EnumerateArray())
+                            if (block.String("type") == "text" && block.String("text") is { } text) yield return new HarnessText(text);
+                    var usage = data.Get("usage");
+                    if (usage.Get("inputTokens").TryInt(out int input) && usage.Get("outputTokens").TryInt(out int output))
+                        yield return new HarnessUsage(input, output);
+                    break;
+                case "tool/call" when committed && data.String("callId") is { } call && data.String("arguments") is { } args:
+                    if (Shown(tools, call, data.String("name"), args) is { } shown) yield return shown;
+                    break;
+                case "tool/result" when committed && item.String("surfaceOp") == "append":
+                    var result = data.Get("message");
+                    if (result.String("toolCallId") is { } id && result.Get("content") is { ValueKind: JsonValueKind.Array } parts)
+                    {
+                        var outputText = string.Join("\n", parts.EnumerateArray().Select(part => part.String("text")).OfType<string>());
+                        yield return new HarnessToolResult(id, outputText[..Math.Min(outputText.Length, HarnessStream.MaxToolOutput)],
+                            result.Get("isError").ValueKind == JsonValueKind.True);
+                    }
+                    break;
+            }
+        }
+    }
+
+    /// <summary>The call as shown, by its tool name without DeepSeek's server prefix (agent_s__…).</summary>
+    private static HarnessToolCall? Shown(HostTools tools, string call, string? name, string args)
+    {
+        JsonElement input;
+        try { using var json = JsonDocument.Parse(string.IsNullOrWhiteSpace(args) ? "{}" : args); input = json.RootElement.Clone(); }
+        catch (JsonException) { return null; }
+        name ??= "";
+        var bare = name.LastIndexOf("__", StringComparison.Ordinal) is var at and >= 0 ? name[(at + 2)..] : name;
+        return tools.Describe(call, bare, input) ?? (bare == name ? null : tools.Describe(call, name, input));
+    }
+}

@@ -1,0 +1,288 @@
+import Foundation
+
+public struct TaskChatMember: Identifiable, Equatable, Codable, Sendable {
+    public let id: UUID
+    public let name: String
+    public let handle: String
+    /// What this agent does in **this** group chat, written by the user: the task it takes by default,
+    /// what it owns, who it hands work to. Fed to the responder picker and to the member's own turn.
+    public var groupRole: String?
+
+    public init(id: UUID, name: String, handle: String, groupRole: String? = nil) {
+        self.id = id
+        self.name = name
+        self.handle = handle
+        self.groupRole = groupRole
+    }
+}
+
+public struct TaskChatMessage: Identifiable, Equatable, Codable, Sendable {
+    public enum Author: Equatable, Codable, Sendable {
+        case user
+        case bot(id: UUID, name: String, avatarColor: Int?, avatarImage: String?)
+        case notice
+    }
+
+    public let id: UUID
+    public let author: Author
+    public let text: String
+    public let attachmentNames: [String]?
+
+    public init(id: UUID = UUID(), author: Author, text: String, attachmentNames: [String]? = nil) {
+        self.id = id
+        self.author = author
+        self.text = text
+        self.attachmentNames = attachmentNames
+    }
+}
+
+/// Shared chat members can work on the same physical computer.
+public enum TaskComputerID: Hashable, Sendable {
+    case sandbox
+    case thisMac
+    case sai(endpoint: URL, machine: String)
+    case box(endpoint: URL, name: String?)
+
+    public init?(location: AgentLocation, computer: CloudComputer?, endpoint: URL?, machine: String?, box: String?) {
+        switch location {
+        case .linuxVM: self = .sandbox
+        case .thisMac: self = .thisMac
+        case .cloud:
+            guard let computer, let endpoint else { return nil }
+            switch computer {
+            case .sai: self = .sai(endpoint: endpoint, machine: machine ?? "")
+            case .box:
+                let name = box?.trimmingCharacters(in: .whitespacesAndNewlines)
+                self = .box(endpoint: endpoint, name: name?.isEmpty == false ? name : nil)
+            }
+        }
+    }
+
+    public func conflicts(with other: Self) -> Bool {
+        // On This Mac, the desktop tool owns the lock while a screen operation runs.
+        self != .thisMac && sharesDesktop(with: other)
+    }
+
+    public func sharesDesktop(with other: Self) -> Bool {
+        if case let .box(endpoint, name) = self, case let .box(otherEndpoint, otherName) = other {
+            // The default Box can refer to a named Box on the same endpoint.
+            return endpoint == otherEndpoint && (name == nil || otherName == nil || name == otherName)
+        }
+        return self == other
+    }
+}
+
+public enum TaskChatRouting {
+    private static let locale = Locale(identifier: "en_US_POSIX")
+    private static let slugSeparators = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789").inverted
+    private static let mentionStart = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}\p{M}_@./=\\])@(?=[\p{L}\p{N}\p{M}_-])"#)
+    private static let inlineCode = try! NSRegularExpression(pattern: #"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)"#)
+    private static let continuation = try! NSRegularExpression(
+        pattern: #"(?i)\A(?:please[ \t,]+)?(?:continue|keep[ \t]+going|go[ \t]+on)(?:[ \t,]+please)?[ \t]*[.!?…]*\z"#)
+    private static let maximumRepliesPerMember = 2
+
+    public static func members(for bots: [(id: UUID, name: String)], retaining existing: [TaskChatMember] = [],
+                               reservedHandles: Set<String> = []) -> [TaskChatMember] {
+        var ids = Set<UUID>()
+        var handles = reservedHandles.union(existing.map(\.handle))
+        var members: [TaskChatMember] = []
+        for bot in bots where ids.insert(bot.id).inserted {
+            if let match = existing.first(where: { $0.id == bot.id }) {
+                // The handle and the member's role in this group survive a re-save of the members.
+                members.append(TaskChatMember(id: bot.id, name: bot.name, handle: match.handle,
+                                              groupRole: match.groupRole))
+                continue
+            }
+            let words = bot.name.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: locale)
+                .lowercased().components(separatedBy: slugSeparators).filter { !$0.isEmpty }
+            let base = words.isEmpty ? "bot" : words.joined(separator: "-")
+            var handle = base
+            var suffix = 2
+            while !handles.insert(handle).inserted {
+                handle = "\(base)-\(suffix)"
+                suffix += 1
+            }
+            members.append(TaskChatMember(id: bot.id, name: bot.name, handle: handle))
+        }
+        return members
+    }
+
+    public enum ComposerAction: Equatable {
+        case completeMention(UUID)
+        case send
+        case none
+    }
+
+    public static func composerAction(highlightedMember: UUID?, suggestedMember: UUID?,
+                                      hasUnfinishedMention: Bool, canSend: Bool) -> ComposerAction {
+        if let highlightedMember { return .completeMention(highlightedMember) }
+        if hasUnfinishedMention {
+            return suggestedMember.map(ComposerAction.completeMention) ?? .none
+        }
+        return canSend ? .send : .none
+    }
+
+    public static func canStartReply(to memberID: UUID, explicitlyAddressed: Bool, activeMembers: Set<UUID>,
+                                     waitingMembers: Set<UUID>, earlierReplyIsWaiting: Bool) -> Bool {
+        if explicitlyAddressed {
+            return !activeMembers.contains(memberID) && !waitingMembers.contains(memberID)
+        }
+        return activeMembers.isEmpty && !earlierReplyIsWaiting
+    }
+
+    /// Nil means an explicit mention could not be resolved. An unaddressed message goes to the roster.
+    public static func userRecipients(in text: String, members: [TaskChatMember], reservedHandles: Set<String> = []) -> [UUID]? {
+        guard let recipients = addressedRecipients(in: text, members: members, reservedHandles: reservedHandles) else { return nil }
+        return recipients.isEmpty ? nextRecipients(members.map(\.id), members: members, excluding: []) : recipients
+    }
+
+    /// Distinct explicit addresses in mention order. An empty result leaves the choice to the caller.
+    public static func addressedRecipients(in text: String, members: [TaskChatMember], reservedHandles: Set<String> = []) -> [UUID]? {
+        let mentions = mentions(in: text, members: members, reservedHandles: reservedHandles)
+        let recipients = mentions.compactMap(\.id)
+        guard recipients.count == mentions.count else { return nil }
+        return nextRecipients(recipients, members: members, excluding: [])
+    }
+
+    public static func mentionRanges(in text: String, members: [TaskChatMember],
+                                     reservedHandles: Set<String> = []) -> [Range<String.Index>] {
+        mentions(in: text, members: members, reservedHandles: reservedHandles).compactMap {
+            $0.id == nil ? nil : $0.range
+        }
+    }
+
+    /// A bare instruction to resume the previous request, without replacing or redirecting it.
+    public static func isContinuationRequest(_ text: String) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return continuation.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    private static func mentions(in text: String, members: [TaskChatMember],
+                                 reservedHandles: Set<String>) -> [(id: UUID?, range: Range<String.Index>)] {
+        let handles = aliases(for: members, using: \.handle)
+        let names = aliases(for: members, using: \.name).filter { !reservedHandles.contains($0.key) }
+        // Handles remain authoritative when somebody's display name is spelled the same way.
+        let targets = handles.merging(names) { handle, _ in handle }
+        let tokens = targets.keys.sorted { $0.count > $1.count }
+        var resolved: [(UUID?, Range<String.Index>)] = []
+        for line in routableLines(in: text) {
+            let bounds = NSRange(line.startIndex..<line.endIndex, in: text)
+            let code = inlineCode.matches(in: text, range: bounds).map(\.range)
+            for match in mentionStart.matches(in: text, range: bounds) {
+                guard !code.contains(where: { NSLocationInRange(match.range.location, $0) }),
+                      let start = Range(match.range, in: text) else { continue }
+                let tail = text[start.upperBound..<line.endIndex]
+                let tokensAtStart = tokens.lazy.compactMap { token in
+                    mentionEnd(for: token, in: tail).map { (token, $0) }
+                }
+                if let (token, end) = tokensAtStart.first, let ids = targets[token], ids.count == 1 {
+                    resolved.append((ids.first, start.lowerBound..<end))
+                } else {
+                    resolved.append((nil, start))
+                }
+            }
+        }
+        return resolved
+    }
+
+    /// A bot addresses another bot with a standalone, nonempty @handle: request line.
+    public static func botRecipients(in text: String, members: [TaskChatMember]) -> [UUID] {
+        let handles = aliases(for: members, using: \.handle)
+        let recipients = botDirectives(in: text).compactMap { directive -> UUID? in
+            guard let ids = handles[directive.handle], ids.count == 1 else { return nil }
+            return ids.first
+        }
+        return nextRecipients(recipients, members: members, excluding: [])
+    }
+
+    /// The text addressed to this handle, in the order the sender wrote the requests.
+    public static func botRequest(in text: String, to member: TaskChatMember) -> String? {
+        let handle = folded(member.handle)
+        let requests = botDirectives(in: text).filter { $0.handle == handle }.map(\.request)
+        return requests.isEmpty ? nil : requests.joined(separator: "\n")
+    }
+
+    private static func botDirectives(in text: String) -> [(handle: String, request: String)] {
+        routableLines(in: text).compactMap { line in
+            guard line.first == "@", let separator = line.firstIndex(of: ":") else { return nil }
+            let handle = folded(String(line[line.index(after: line.startIndex)..<separator]))
+            let request = line[line.index(after: separator)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !handle.isEmpty, !request.isEmpty else { return nil }
+            return (handle, request)
+        }
+    }
+
+    /// Keep the order of distinct, eligible recipients.
+    public static func nextRecipients(_ candidates: [UUID], members: [TaskChatMember], excluding scheduled: Set<UUID>) -> [UUID] {
+        let membership = Set(members.map(\.id))
+        var seen = scheduled
+        return candidates.filter { membership.contains($0) && seen.insert($0).inserted }
+    }
+
+    /// A pending user reply can take the bot’s request. Give members who already replied a
+    /// follow-up without allowing a bot exchange to keep a user message running indefinitely.
+    public static func followUps(in text: String, from sender: UUID, members: [TaskChatMember],
+                                 queuedUserReplies: Set<UUID>, scheduledReplies: [UUID: Int])
+        -> (redirect: Set<UUID>, enqueue: [UUID], limited: [UUID]) {
+        var redirect = Set<UUID>()
+        var enqueue: [UUID] = []
+        var limited: [UUID] = []
+        for id in botRecipients(in: text, members: members) where id != sender {
+            if queuedUserReplies.contains(id) {
+                redirect.insert(id)
+            } else if scheduledReplies[id, default: 0] < maximumRepliesPerMember {
+                enqueue.append(id)
+            } else {
+                limited.append(id)
+            }
+        }
+        return (redirect, enqueue, limited)
+    }
+
+    private static func aliases(for members: [TaskChatMember], using key: KeyPath<TaskChatMember, String>) -> [String: Set<UUID>] {
+        var aliases: [String: Set<UUID>] = [:]
+        for member in members {
+            let alias = folded(member[keyPath: key])
+            if !alias.isEmpty { aliases[alias, default: []].insert(member.id) }
+        }
+        return aliases
+    }
+
+    private static func folded(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: .caseInsensitive, locale: locale)
+    }
+
+    private static func mentionEnd(for token: String, in tail: Substring) -> String.Index? {
+        guard let range = tail.range(of: token, options: [.anchored, .caseInsensitive], locale: locale) else { return nil }
+        guard range.upperBound < tail.endIndex else { return range.upperBound }
+        let next = tail[range.upperBound]
+        guard !next.isLetter, !next.isNumber, next != "_", next != "-", next != "@" else { return nil }
+        return range.upperBound
+    }
+
+    /// Explicit directives in Markdown block quotes, fenced code, and indented code are examples.
+    private static func routableLines(in text: String) -> [Substring] {
+        var fence: (marker: Character, width: Int)?
+        var lines: [Substring] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            let indent = line.prefix(while: { $0 == " " || $0 == "\t" })
+            let content = line.dropFirst(indent.count)
+            if let marker = content.first, marker == "`" || marker == "~" {
+                let width = content.prefix(while: { $0 == marker }).count
+                if width >= 3 {
+                    if let current = fence {
+                        if current.marker == marker, width >= current.width, content.dropFirst(width).allSatisfy(\.isWhitespace) {
+                            fence = nil
+                        }
+                    } else if indent.count <= 3, !indent.contains("\t") {
+                        fence = (marker, width)
+                    }
+                }
+            }
+            if fence == nil, indent.count <= 3, !indent.contains("\t"), !content.hasPrefix(">") {
+                lines.append(content)
+            }
+        }
+        return lines
+    }
+}

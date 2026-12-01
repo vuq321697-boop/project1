@@ -1,0 +1,1374 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import AgentSCore
+
+struct TaskChatSidebarSection: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var taskChats: TaskChats
+    @State private var editing: TaskChatEditSheet?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            SideHeader(title: "Group Chats", symbol: "bubble.left.and.bubble.right")
+            ForEach(taskChats.rooms, id: \.id) { room in
+                let selected = taskChats.selectedID == room.id
+                Button { taskChats.select(room.id) } label: {
+                    HStack(spacing: 12) {
+                        TaskSidebarAvatars(members: room.members)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: room.title).font(.body.weight(.medium)).lineLimit(1)
+                            HStack(spacing: 4) {
+                                Text(room.members.count == 1 ? "1 member" : "\(room.members.count) members")
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                ForEach(computerPlatforms(for: room), id: \.self) { platform in
+                                    AgentComputerBadge(platform: platform)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if taskChats.active(for: room.id) != nil { ProgressView().controlSize(.small) }
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(selected ? Theme.bubble.opacity(1.6) : .clear, in: RoundedRectangle(cornerRadius: 12))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+                .contextMenu {
+                    Button("Rename", systemImage: "pencil") { editing = .rename(room) }
+                    Button("Manage members", systemImage: "person.2") { editing = .members(room) }
+                }
+            }
+        }
+        .sheet(item: $editing) { $0.content }
+    }
+
+    private func computerPlatforms(for room: TaskChatRoom) -> [AgentComputerPlatform] {
+        var seen: Set<AgentComputerPlatform> = []
+        return room.members.compactMap { member in
+            guard let session = model.agents.first(where: { $0.id == member.id }) else { return nil }
+            let platform = model.computerPlatform(for: session.config)
+            return seen.insert(platform).inserted ? platform : nil
+        }
+    }
+}
+
+private struct TaskSidebarAvatars: View {
+    @EnvironmentObject private var model: AppModel
+    let members: [TaskChatMember]
+
+    var body: some View {
+        Group {
+            if let first = members.first {
+                if members.count == 1 {
+                    avatar(first, size: 36)
+                } else {
+                    HStack(spacing: -8) {
+                        ForEach(members.prefix(2)) { member in
+                            avatar(member, size: 22)
+                                .overlay { Circle().strokeBorder(Theme.canvas, lineWidth: 1.5) }
+                        }
+                    }
+                }
+            } else {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 36, height: 36)
+        .overlay(alignment: .bottomTrailing) {
+            if members.count > 2 {
+                Text("+\(members.count - 2)")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .padding(.horizontal, 4)
+                    .frame(minWidth: 16, minHeight: 14)
+                    .background(Theme.card, in: Capsule())
+                    .overlay { Capsule().strokeBorder(Theme.hairline) }
+            }
+        }
+    }
+
+    private func avatar(_ member: TaskChatMember, size: CGFloat) -> AgentAvatar {
+        if let agent = model.agents.first(where: { $0.id == member.id }) {
+            return AgentAvatar(config: agent.config, size: size)
+        }
+        return AgentAvatar(name: member.name, avatarImage: nil, avatarColor: nil, size: size)
+    }
+}
+
+struct TaskChatView: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var taskChats: TaskChats
+    @Binding var showsComputer: Bool
+    @State private var attachmentDrafts: [UUID: ComposerAttachmentDraft] = [:]
+    @State private var attachmentPickerRoom: UUID?
+    @State private var showsAttachmentPicker = false
+    @State private var isImageDropTargeted = false
+    @State private var highlightedMember: UUID?
+    @State private var hidesSuggestions = false
+    @State private var editing: TaskChatEditSheet?
+    @State private var isTitleHovered = false
+    @FocusState private var composerFocused: Bool
+
+    fileprivate enum ScrollAnchor: Hashable {
+        case message(UUID)
+        case activity(UUID)
+        case busy(UUID)
+        case approval(String)
+        case queued
+        case continuation
+    }
+
+    private struct ContinuationRevision: Equatable {
+        let member: TaskChatMember
+        let requestedWork: String
+    }
+
+    private struct TranscriptRevision: Equatable {
+        let lastMessage: UUID?
+        let target: ScrollAnchor?
+        let queued: Int
+        let busy: [UUID]
+        let continuations: [ContinuationRevision]
+    }
+
+    var body: some View {
+        Group {
+            if let room = taskChats.rooms.first(where: { $0.id == taskChats.selectedID }) {
+                chat(room)
+            }
+        }
+        .sheet(item: $editing) { $0.content }
+        .fileImporter(isPresented: $showsAttachmentPicker, allowedContentTypes: [.image],
+                      allowsMultipleSelection: true, onCompletion: attachPickedImages)
+        .onChange(of: taskChats.selectedID) {
+            composerFocused = false
+            highlightedMember = nil
+            hidesSuggestions = false
+            isImageDropTargeted = false
+            isTitleHovered = false
+        }
+        .onChange(of: taskChats.rooms.map(\.id)) { _, rooms in
+            attachmentDrafts = attachmentDrafts.filter { rooms.contains($0.key) }
+        }
+    }
+
+    private func chat(_ room: TaskChatRoom) -> some View {
+        let draft = draftBinding(for: room.id)
+        let suggestions = mentionSuggestions(in: draft.wrappedValue, members: room.members)
+        let action = composerAction(in: draft.wrappedValue, room: room, suggestions: suggestions)
+        let selectedMember = if case let .completeMention(id) = action { id } else { nil as UUID? }
+        return VStack(spacing: 0) {
+            header(room)
+            Divider()
+            transcript(room)
+            VStack(alignment: .leading, spacing: 6) {
+                if let error = taskChats.sendError(for: room.id) ?? taskChats.error {
+                    Text(verbatim: error).font(.caption).foregroundStyle(.red)
+                }
+                if !suggestions.isEmpty {
+                    mentionPicker(suggestions, selectedMember: selectedMember) { chooseMention($0, in: draft) }
+                }
+                composer(draft: draft, room: room, suggestions: suggestions, action: action,
+                         selectedMember: selectedMember)
+            }
+            .frame(maxWidth: 820, alignment: .leading)
+            .padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.canvas)
+        .modifier(GroupSubscriptionLimits(memberIDs: room.members.map(\.id)))
+        .onDrop(of: [.fileURL, .image], isTargeted: $isImageDropTargeted) { acceptImageDrop($0, in: room.id) }
+    }
+
+    private func header(_ room: TaskChatRoom) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bubble.left.and.bubble.right").foregroundStyle(.secondary).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Button { editing = .rename(room) } label: {
+                    HStack(spacing: 6) {
+                        Text(verbatim: room.title).font(.headline).lineLimit(1)
+                        Image(systemName: "pencil")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                            .opacity(isTitleHovered ? 1 : 0)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(Color.primary.opacity(isTitleHovered ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isTitleHovered = $0 }
+                .accessibilityLabel("Rename group chat \(room.title)")
+                .help("Rename \(room.title)")
+                if let description = room.description, !description.isEmpty {
+                    Text(verbatim: description).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .help(description)
+                }
+            }
+            .layoutPriority(1)
+            WindowHeaderSpace(minWidth: 8).layoutPriority(-1)
+            ViewThatFits(in: .horizontal) {
+                headerActions(room, compact: false)
+                headerActions(room, compact: true)
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: Theme.titleBarHeight)
+    }
+
+    private func headerActions(_ room: TaskChatRoom, compact: Bool) -> some View {
+        let memberCount = room.members.count
+        let selection = room.approvalSelection
+        let scope = selection == nil ? "Sandbox runs start automatically. Other computers ask for approval."
+            : "Applies to new agent runs in this group."
+        return HStack(spacing: 8) {
+            ChatApprovalMenu(selection: selection, scope: scope, compact: compact) {
+                taskChats.setAutoApproveActions($0, for: room.id)
+            }
+            Button { editing = .members(room) } label: {
+                headerControl("person.2", count: memberCount)
+            }
+            .buttonStyle(.plain)
+            .modifier(ChatButtonHover())
+            .fixedSize()
+            .accessibilityLabel("Group members")
+            .accessibilityValue(memberCount == 1 ? "1 member" : "\(memberCount) members")
+            .help("Manage group members")
+            Button { showsComputer.toggle() } label: {
+                headerControl("display", active: showsComputer)
+            }
+            .buttonStyle(.plain)
+            .modifier(ChatButtonHover())
+            .fixedSize()
+            .accessibilityLabel("Group computers")
+            .accessibilityAddTraits(showsComputer ? [.isSelected] : [])
+            .help(showsComputer ? "Hide group computers" : "Show group computers")
+        }
+        .fixedSize()
+    }
+
+    private func headerControl(_ symbol: String, count: Int? = nil, active: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+            if let count { Text(count.formatted()).monospacedDigit() }
+        }
+        .font(.callout.weight(.medium))
+        .padding(.horizontal, 11).padding(.vertical, 7)
+        .background(active ? Theme.bubble.opacity(2) : Theme.card, in: Capsule())
+        .overlay { Capsule().strokeBorder(Theme.hairline).allowsHitTesting(false) }
+        .contentShape(Capsule())
+    }
+
+    private func transcript(_ room: TaskChatRoom) -> some View {
+        let activeRuns = taskChats.activeRuns(for: room.id)
+        let busyOffers = taskChats.busyOffers(in: room.id)
+        let queued = taskChats.pendingCount(for: room.id) - busyOffers.count
+        let waitingReason = taskChats.waitingReason(for: room.id)
+        let showsQueue = queued > 0 || waitingReason != nil
+        let continuations = room.continuationOffers
+        let target: ScrollAnchor?
+        if !continuations.isEmpty {
+            target = .continuation
+        } else if let offer = busyOffers.last {
+            target = .busy(offer.id)
+        } else if showsQueue {
+            target = .queued
+        } else if let active = activeRuns.last {
+            target = .activity(active.session.id)
+        } else {
+            target = room.messages.last.map { .message($0.id) }
+        }
+        let revision = TranscriptRevision(lastMessage: room.messages.last?.id, target: target, queued: queued,
+                                          busy: busyOffers.map(\.id), continuations: continuations.map {
+                                              ContinuationRevision(member: $0.member, requestedWork: $0.requestedWork)
+                                          })
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if room.messages.isEmpty {
+                        VStack(spacing: 6) {
+                            Text(room.members.isEmpty ? "Add group members" : "Start the conversation")
+                                .font(.title3.weight(.medium))
+                            if !room.members.isEmpty {
+                                Text("An agent will reply. Use @ to choose who responds.")
+                                    .font(.callout).foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                        }
+                        .padding(.vertical, 36)
+                        .frame(maxWidth: .infinity)
+                    }
+                    ForEach(room.messages, id: \.id) {
+                        TaskChatMessageRow(message: $0, mentionRanges: room.mentionRanges(in:))
+                            .id(ScrollAnchor.message($0.id))
+                    }
+                    ForEach(activeRuns, id: \.session.id) { active in
+                        TaskChatLiveRun(name: active.displayName, session: active.session,
+                                        mentionRanges: room.mentionRanges(in:),
+                                        stop: { taskChats.stopRun(active.session) },
+                                        revealApproval: { proxy.scrollTo(ScrollAnchor.approval($0), anchor: .top) },
+                                        revealActivity: { proxy.scrollTo(ScrollAnchor.activity(active.session.id), anchor: .top) },
+                                        revealReply: { proxy.scrollTo(ScrollAnchor.activity(active.session.id), anchor: .bottom) })
+                            .id(ScrollAnchor.activity(active.session.id))
+                    }
+                    if showsQueue {
+                        let queueSummary = queued == 1 ? "1 reply queued" : "\(queued) replies queued"
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Label {
+                                    Text(verbatim: waitingReason ?? queueSummary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } icon: {
+                                    Image(systemName: "clock")
+                                }
+                                .font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Cancel queued replies", role: .destructive) { taskChats.cancelPending(in: room.id) }
+                                    .controlSize(.small)
+                                    .fixedSize()
+                            }
+                            if waitingReason != nil, queued > 1 {
+                                Text(queueSummary).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .id(ScrollAnchor.queued)
+                    }
+                    ForEach(busyOffers) { offer in
+                        TaskChatBusyCard(offer: offer, session: offer.run.session) { choice in
+                            taskChats.resolveBusyOffer(offer.id, for: offer.run.session.id, choice: choice)
+                        }
+                        .id(ScrollAnchor.busy(offer.id))
+                    }
+                    if !continuations.isEmpty {
+                        TaskContinuationCard(roomID: room.id, offers: continuations)
+                            .id(ScrollAnchor.continuation)
+                    }
+                }
+                .padding(.horizontal, 24).padding(.vertical, 16)
+                .frame(maxWidth: 820, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+            .task(id: revision) {
+                await Task.yield()
+                guard !Task.isCancelled, let target else { return }
+                // A real row can be measured when the heights of earlier Markdown rows are still estimated.
+                proxy.scrollTo(target, anchor: target == .continuation ? .top : .bottom)
+            }
+        }
+        .id(room.id)
+    }
+
+    private func composer(draft: Binding<String>, room: TaskChatRoom, suggestions: [TaskChatMember],
+                          action: TaskChatRouting.ComposerAction, selectedMember: UUID?) -> some View {
+        let text = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachments = attachmentDrafts[room.id] ?? ComposerAttachmentDraft()
+        let hasImages = !attachments.files.isEmpty
+        let recipients = room.addressedRecipients(in: text, hasAttachments: hasImages)
+        let importing = attachments.pendingDrops > 0
+        let dropTarget = isImageDropTargeted && !importing
+        let actionEnabled = action != .none
+        let actionLabel = if case .completeMention = action { "Select agent mention" } else { "Send message" }
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(recipientLabel(recipients, members: room.members))
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                .padding(.leading, 4)
+            VStack(alignment: .leading, spacing: 4) {
+                attachmentDetails(attachments, in: room.id)
+                HStack(alignment: .top, spacing: 8) {
+                    attachmentButton(for: room.id)
+                        .disabled(importing)
+                    HStack(alignment: .bottom, spacing: 8) {
+                        TextField("Message the group…", text: draft, axis: .vertical)
+                            .textFieldStyle(.plain)
+                            .font(.body)
+                            .lineLimit(1...6)
+                            .focused($composerFocused)
+                            .onSubmit { submit(draft, room: room, suggestions: suggestions) }
+                            .onKeyPress(.return, phases: [.down, .repeat]) { press in
+                                let modifiers = press.modifiers.intersection([.shift, .command, .control, .option])
+                                let window = NSApp.currentEvent?.window ?? NSApp.keyWindow
+                                guard modifiers == .shift, let editor = window?.firstResponder as? NSTextView,
+                                      !editor.hasMarkedText() else { return .ignored }
+                                editor.insertNewlineIgnoringFieldEditor(nil)
+                                return .handled
+                            }
+                            .onKeyPress(.upArrow) { moveMention(by: -1, in: suggestions, from: selectedMember) }
+                            .onKeyPress(.downArrow) { moveMention(by: 1, in: suggestions, from: selectedMember) }
+                            .onKeyPress(.escape) {
+                                guard !suggestions.isEmpty else { return .ignored }
+                                hidesSuggestions = true
+                                highlightedMember = nil
+                                return .handled
+                            }
+                            .background(ComposerKeyboardShortcuts(
+                                isEnabled: composerFocused,
+                                onReturn: { submit(draft, room: room, suggestions: suggestions) },
+                                paste: { pasteImages(in: room.id) }
+                            ))
+                            .padding(.vertical, 9)
+                        Button { submit(draft, room: room, suggestions: suggestions) } label: {
+                            Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(Theme.onAccent)
+                                .frame(width: 34, height: 34)
+                                .background(Theme.accent, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .modifier(ChatButtonHover(tint: Theme.onAccent.opacity(0.15)))
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(!actionEnabled)
+                        .opacity(actionEnabled ? 1 : 0.4)
+                        .accessibilityLabel(actionLabel)
+                        .help(actionLabel)
+                    }
+                }
+                .padding(.leading, 8).padding(.trailing, 6)
+            }
+            .padding(.vertical, 6)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 24))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24)
+                    .strokeBorder(dropTarget ? Theme.accent : Theme.hairline, lineWidth: dropTarget ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func attachmentButton(for roomID: UUID) -> some View {
+        Button {
+            attachmentPickerRoom = roomID
+            showsAttachmentPicker = true
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 30, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .modifier(ChatButtonHover())
+        .accessibilityLabel("Attach images")
+        .help("Attach images")
+    }
+
+    @ViewBuilder private func attachmentDetails(_ attachments: ComposerAttachmentDraft, in roomID: UUID) -> some View {
+        if !attachments.files.isEmpty {
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(attachments.files) { file in
+                        ChatAttachmentChip(name: file.url.lastPathComponent) {
+                            attachmentDrafts[roomID]?.files.removeAll { $0.id == file.id }
+                            attachmentDrafts[roomID]?.error = nil
+                            composerFocused = true
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+            .scrollIndicators(.hidden)
+            .padding(.top, 4)
+        }
+        if attachments.pendingDrops > 0 {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini).accessibilityHidden(true)
+                Text("Attaching images…").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+        } else if let error = attachments.error {
+            Text(verbatim: error).font(.caption).foregroundStyle(.red)
+                .padding(.horizontal, 14)
+        }
+    }
+
+    private func attachPickedImages(_ result: Result<[URL], Error>) {
+        guard let roomID = attachmentPickerRoom else { return }
+        attachmentPickerRoom = nil
+        guard taskChats.rooms.contains(where: { $0.id == roomID }) else { return }
+        var draft = attachmentDrafts[roomID] ?? ComposerAttachmentDraft()
+        switch result {
+        case let .success(urls):
+            let images = urls.filter(\.isFileURL).map { ComposerFile(url: $0) }.filter(\.isImage)
+            draft.error = images.count == urls.count ? nil : "Choose image files to attach."
+            for image in images { draft.append(image) }
+        case let .failure(error):
+            draft.error = "Couldn’t attach images. \(error.localizedDescription)"
+        }
+        attachmentDrafts[roomID] = draft
+        if taskChats.selectedID == roomID { composerFocused = true }
+    }
+
+    private func pasteImages(in roomID: UUID) -> Bool {
+        guard taskChats.selectedID == roomID else { return false }
+        var draft = attachmentDrafts[roomID] ?? ComposerAttachmentDraft()
+        guard draft.appendClipboardImages() else { return false }
+        attachmentDrafts[roomID] = draft
+        return true
+    }
+
+    private func acceptImageDrop(_ providers: [NSItemProvider], in roomID: UUID) -> Bool {
+        guard taskChats.selectedID == roomID, attachmentDrafts[roomID]?.pendingDrops ?? 0 == 0 else { return false }
+        let images = providers.filter(ComposerFile.accepts)
+        guard !images.isEmpty else { return false }
+        attachmentDrafts[roomID, default: ComposerAttachmentDraft()].pendingDrops = images.count
+        attachmentDrafts[roomID]?.error = nil
+        for provider in images {
+            ComposerFile.load(from: provider) { file in
+                Task { @MainActor in finishImageDrop(file, in: roomID) }
+            }
+        }
+        return true
+    }
+
+    private func finishImageDrop(_ file: ComposerFile?, in roomID: UUID) {
+        guard var draft = attachmentDrafts[roomID], draft.pendingDrops > 0,
+              taskChats.rooms.contains(where: { $0.id == roomID }) else { return }
+        if let file, file.isImage { draft.append(file) }
+        else { draft.error = "Couldn’t attach one or more dropped images." }
+        draft.pendingDrops -= 1
+        attachmentDrafts[roomID] = draft
+        if draft.pendingDrops == 0, taskChats.selectedID == roomID { composerFocused = true }
+    }
+
+    private func recipientLabel(_ recipients: [UUID]?, members: [TaskChatMember]) -> String {
+        guard !members.isEmpty else { return "Add members to send a message." }
+        guard let recipients else { return "Choose a group member for each @mention." }
+        if recipients.isEmpty { return "Responder selected automatically" }
+        let chosen = recipients.compactMap { id in members.first(where: { $0.id == id }) }
+        return "To " + chosen.map { "@\($0.handle)" }.joined(separator: ", ")
+    }
+
+    private func draftBinding(for id: UUID) -> Binding<String> {
+        Binding(get: { taskChats.drafts[id, default: ""] }, set: { text in
+            taskChats.drafts[id] = text
+            highlightedMember = nil
+            hidesSuggestions = false
+        })
+    }
+
+    private func mentionRange(in text: String) -> Range<String.Index>? {
+        text.range(of: #"(?<![\p{L}\p{N}\p{M}_@./=\\])@[\p{L}\p{N}\p{M}_-]*\z"#,
+                   options: .regularExpression)
+    }
+
+    private func mentionSuggestions(in text: String, members: [TaskChatMember]) -> [TaskChatMember] {
+        guard composerFocused, !hidesSuggestions, let range = mentionRange(in: text) else { return [] }
+        let query = String(text[range].dropFirst())
+        return members.filter {
+            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.handle.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private func mentionPicker(_ suggestions: [TaskChatMember], selectedMember: UUID?,
+                               choose: @escaping (TaskChatMember) -> Void) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(suggestions, id: \.id) { member in
+                        Button { choose(member) } label: {
+                            TaskChatMemberLine(profile: memberProfile(id: member.id, name: member.name,
+                                                                      handle: member.handle,
+                                                                      session: model.agents.first { $0.id == member.id },
+                                                                      model: model),
+                                               session: model.agents.first { $0.id == member.id })
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(member.id == selectedMember ? Theme.bubble : .clear,
+                                            in: RoundedRectangle(cornerRadius: 6))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .id(member.id)
+                    }
+                }
+                .padding(4)
+            }
+            .frame(height: CGFloat(min(suggestions.count, 4)) * 42 + 8)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+            .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.hairline).allowsHitTesting(false) }
+            .onChange(of: highlightedMember) { _, id in
+                if let id { proxy.scrollTo(id) }
+            }
+        }
+    }
+
+    private func chooseMention(_ member: TaskChatMember, in draft: Binding<String>) {
+        var text = draft.wrappedValue
+        guard let range = mentionRange(in: text) else { return }
+        text.replaceSubrange(range, with: "@\(member.handle) ")
+        draft.wrappedValue = text
+        composerFocused = true
+    }
+
+    private func moveMention(by offset: Int, in suggestions: [TaskChatMember], from selectedMember: UUID?) -> KeyPress.Result {
+        guard !suggestions.isEmpty else { return .ignored }
+        let index = suggestions.firstIndex { $0.id == selectedMember }
+        let next = index.map { min(max($0 + offset, 0), suggestions.count - 1) }
+            ?? (offset > 0 ? 0 : suggestions.count - 1)
+        highlightedMember = suggestions[next].id
+        return .handled
+    }
+
+    private func composerAction(in draft: String, room: TaskChatRoom,
+                                suggestions: [TaskChatMember]) -> TaskChatRouting.ComposerAction {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachments = attachmentDrafts[room.id] ?? ComposerAttachmentDraft()
+        let hasImages = !attachments.files.isEmpty
+        let canSend = attachments.pendingDrops == 0 && !room.members.isEmpty && (!text.isEmpty || hasImages)
+            && room.addressedRecipients(in: text, hasAttachments: hasImages) != nil
+        let unfinishedMention = !suggestions.isEmpty && mentionRange(in: draft).map {
+            room.addressedRecipients(in: String(draft[$0]))?.isEmpty != false
+        } == true
+        let selection = suggestions.first { $0.id == highlightedMember }
+        return TaskChatRouting.composerAction(highlightedMember: selection?.id, suggestedMember: suggestions.first?.id,
+                                              hasUnfinishedMention: unfinishedMention, canSend: canSend)
+    }
+
+    private func submit(_ draft: Binding<String>, room: TaskChatRoom, suggestions: [TaskChatMember]) {
+        switch composerAction(in: draft.wrappedValue, room: room, suggestions: suggestions) {
+        case let .completeMention(memberID):
+            if let member = suggestions.first(where: { $0.id == memberID }) { chooseMention(member, in: draft) }
+            return
+        case .none:
+            return
+        case .send:
+            break
+        }
+        let text = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachments = attachmentDrafts[room.id] ?? ComposerAttachmentDraft()
+        if taskChats.send(text, to: room.id, attachmentURLs: attachments.files.map(\.url)) {
+            draft.wrappedValue = ""
+            attachmentDrafts[room.id] = nil
+        }
+    }
+}
+
+private struct TaskContinuationCard: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var taskChats: TaskChats
+    let roomID: UUID
+    let offers: [TaskContinuationOffer]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Continue paused replies?", systemImage: "pause.circle")
+                .font(.callout.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            ForEach(offers, id: \.id) { offer in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        avatar(for: offer.member).accessibilityHidden(true)
+                        Text(verbatim: offer.member.name).font(.callout.weight(.medium)).lineLimit(1)
+                        if let session = model.agents.first(where: { $0.id == offer.member.id }) {
+                            AgentComputerBadge(platform: model.computerPlatform(for: session.config))
+                        }
+                    }
+                    Text(verbatim: offer.requestedWork)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button("Dismiss", role: .cancel) { taskChats.dismissPausedReplies(in: roomID) }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Dismiss paused replies")
+                Button("Continue") { _ = taskChats.continuePausedReplies(in: roomID) }
+                    .buttonStyle(.borderedProminent).tint(Theme.accent)
+                    .accessibilityLabel("Continue paused replies")
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.hairline).allowsHitTesting(false) }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func avatar(for member: TaskChatMember) -> AgentAvatar {
+        if let agent = model.agents.first(where: { $0.id == member.id }) {
+            return AgentAvatar(config: agent.config, size: 20)
+        }
+        return AgentAvatar(name: member.name, avatarImage: nil, avatarColor: nil, size: 20)
+    }
+}
+
+private struct TaskChatMessageRow: View {
+    @EnvironmentObject private var model: AppModel
+    let message: TaskChatMessage
+    let mentionRanges: (String) -> [Range<String.Index>]
+
+    var body: some View {
+        switch message.author {
+        case .user:
+            HStack {
+                Spacer(minLength: 64)
+                VStack(alignment: .trailing, spacing: 4) {
+                    let attachments = message.attachmentNames ?? []
+                    if !message.text.isEmpty || attachments.isEmpty {
+                        UserPromptBubble(prompt: message.text, mentionRanges: mentionRanges)
+                    }
+                    ForEach(Array(attachments.enumerated()), id: \.offset) { _, name in
+                        ChatAttachmentChip(name: name).fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+        case let .bot(id, name, avatarColor, avatarImage):
+            HStack(alignment: .top, spacing: 8) {
+                AgentAvatar(name: name, avatarImage: avatarImage, avatarColor: avatarColor, size: 24)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text(verbatim: name).font(.callout.weight(.semibold)).lineLimit(1)
+                        if let session = model.agents.first(where: { $0.id == id }) {
+                            AgentComputerBadge(platform: model.computerPlatform(for: session.config))
+                        }
+                    }
+                    ChatMarkdown(markdown: message.text, mentionRanges: mentionRanges)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        case .notice:
+            Text(verbatim: message.text).font(.callout).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct TaskChatBusyCard: View {
+    let offer: TaskChatBusyOffer
+    @ObservedObject var session: AgentSession
+    let choose: (TaskChatBusyChoice) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: "\(offer.run.displayName) is busy")
+                .font(.callout.weight(.medium))
+            Text(verbatim: offer.text.isEmpty ? "Image request" : offer.text)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            HStack {
+                Button("Wait") { choose(.wait) }
+                    .help("Keep this request in the group’s queue")
+                Button("Steer current work") { choose(.steer) }
+                    .disabled(!offer.canSteer || !session.canSteer || session.isSendingSteering)
+                    .help(offer.canSteer ? "Send this message into the active turn when it is ready"
+                                         : "Steering is unavailable for this request")
+                if offer.canClone {
+                    Button("Run a clone") { choose(.clone) }
+                        .help("Start this request in a separate local session")
+                }
+            }
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct TaskChatLiveRun: View {
+    @EnvironmentObject private var model: AppModel
+    let name: String
+    @ObservedObject var session: AgentSession
+    let mentionRanges: (String) -> [Range<String.Index>]
+    let stop: () -> Void
+    let revealApproval: (String) -> Void
+    let revealActivity: () -> Void
+    let revealReply: () -> Void
+    @State private var showsActivity = false
+    @State private var expandedStepID: String?
+
+    var body: some View {
+        let approvals = session.pendingActionItems
+        let approvalIDs = Set(approvals.map(\.id))
+        let transcript = ChatTranscript(session.items)
+        let latestReplyID = session.items.last { $0.kind == .agent && !$0.isBlankAssistantMessage }?.id
+        let steps = session.items.filter { item in
+            if case .step = item.kind { return true }
+            return false
+        }
+        let status = statusTitle(steps: steps, needsApproval: !approvals.isEmpty)
+        let workspace = session.config.codexWorkspaceURL
+        let platform = model.computerPlatform(for: session.config)
+        let activityLabel = "\(name), \(platform.label), \(status)"
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button { showsActivity.toggle() } label: {
+                    HStack(spacing: 8) {
+                        AgentAvatar(config: session.config, size: 22).accessibilityHidden(true)
+                        HStack(spacing: 5) {
+                            Text(verbatim: name).font(.callout.weight(.medium)).lineLimit(1)
+                                .help(name)
+                            AgentComputerBadge(platform: platform)
+                        }
+                        .frame(maxWidth: 111, alignment: .leading)
+                        HStack(spacing: 6) {
+                            Group {
+                                if approvals.isEmpty && !session.isStopping { ProgressView().controlSize(.mini) }
+                                else { Color.clear }
+                            }
+                            .frame(width: 14, height: 16)
+                            .accessibilityHidden(true)
+                            Text(verbatim: status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                .help(status)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if let workspace {
+                            TaskChatWorkspaceLabel(folder: workspace)
+                                .frame(maxWidth: 110, alignment: .trailing)
+                        }
+                        Image(systemName: showsActivity ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            .frame(width: 12)
+                            .opacity(steps.isEmpty ? 0 : 1)
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(steps.isEmpty)
+                .accessibilityLabel(workspace.map { "\(activityLabel), workspace folder \($0.path)" } ?? activityLabel)
+                .accessibilityHint(showsActivity ? "Hide action history" : "Show action history")
+                Button("Stop", role: .destructive, action: stop)
+                    .controlSize(.small).fixedSize().disabled(session.isStopping)
+            }
+            .padding(9)
+            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10))
+            ForEach(transcript.rows) { row in
+                switch row.content {
+                case let .activity(steps):
+                    if showsActivity {
+                        ChatActivitySteps(steps: steps, isCurrentTurnRunning: session.isRunning && row.isCurrentTurn,
+                                          expandedStepSelection: $expandedStepID)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.hairline).allowsHitTesting(false) }
+                    }
+                case let .message(item):
+                    // The .user row contains the generated group prompt.
+                    if item.kind == .agent {
+                        ChatMarkdown(markdown: item.text, mentionRanges: mentionRanges)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4).padding(.vertical, 2)
+                    } else if approvalIDs.contains(item.id) {
+                        ChatRow(item: item).environmentObject(session)
+                            .id(TaskChatView.ScrollAnchor.approval(item.id))
+                    }
+                }
+            }
+        }
+        .task(id: showsActivity) {
+            guard showsActivity else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            revealActivity()
+        }
+        .task(id: approvals.first?.id) {
+            guard let approval = approvals.first else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            revealApproval(approval.id)
+        }
+        .task(id: latestReplyID) {
+            guard latestReplyID != nil, approvals.isEmpty, !showsActivity else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            revealReply()
+        }
+    }
+
+    private func statusTitle(steps: [ChatItem], needsApproval: Bool) -> String {
+        if session.isStopping { return "Stopping…" }
+        if needsApproval { return "Approval needed" }
+        // Task turns have a fresh session. Prefer a step still running when tools overlap.
+        let running = steps.last { item in
+            if case .step(_, false, false, _) = item.kind { return true }
+            return false
+        }
+        return (running ?? steps.last)?.activityStepTitle ?? "Working…"
+    }
+}
+
+private enum TaskChatEditSheet: Identifiable {
+    case rename(TaskChatRoom)
+    case members(TaskChatRoom)
+
+    var id: UUID {
+        switch self {
+        case let .rename(room), let .members(room): room.id
+        }
+    }
+
+    @MainActor @ViewBuilder var content: some View {
+        switch self {
+        case let .rename(room): TaskChatRenameSheet(room: room)
+        case let .members(room): TaskChatEditor(room: room)
+        }
+    }
+}
+
+private struct TaskChatRenameSheet: View {
+    @EnvironmentObject private var taskChats: TaskChats
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var nameFocused: Bool
+    @State private var name: String
+    @State private var failure: String?
+    private let roomID: UUID
+
+    init(room: TaskChatRoom) {
+        roomID = room.id
+        _name = State(initialValue: room.title)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Rename group chat").font(.headline)
+            TextField("Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFocused)
+            if let failure {
+                Text(verbatim: failure).font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Rename", action: rename)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmedName.isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 340)
+        .task { nameFocused = true }
+        .onChange(of: name) { failure = nil }
+    }
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func rename() {
+        guard !trimmedName.isEmpty else { return }
+        guard let room = taskChats.rooms.first(where: { $0.id == roomID }) else {
+            failure = "This group chat is no longer available."
+            return
+        }
+        // The editor can refresh member routes. Rename only when the name actually changes.
+        if trimmedName == room.title ||
+            taskChats.save(id: room.id, title: trimmedName, memberIDs: room.members.map(\.id), description: room.description) {
+            dismiss()
+        } else {
+            failure = taskChats.error ?? "Couldn’t save the group name."
+        }
+    }
+}
+
+struct TaskChatEditor: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var taskChats: TaskChats
+    @Environment(\.dismiss) private var dismiss
+    let room: TaskChatRoom?
+    @State private var title: String
+    @State private var groupDescription: String
+    @State private var memberIDs: [UUID]
+    @State private var showsError = false
+    @State private var presentedProfileID: UUID?
+    @State private var editingMember: TaskChatMember?
+
+    init(room: TaskChatRoom?) {
+        self.room = room
+        _title = State(initialValue: room?.title ?? "")
+        _groupDescription = State(initialValue: room?.description ?? "")
+        _memberIDs = State(initialValue: room?.members.map(\.id) ?? [])
+    }
+
+    var body: some View {
+        let codexAccessChanges = selectedCodexAccessChanges
+        let saveLabel = if room == nil { "Create" } else if codexAccessChanges.isEmpty { "Save" } else { "Save Codex access" }
+        VStack(alignment: .leading, spacing: 0) {
+            Text(room == nil ? "New group chat" : "Manage members")
+                .font(.headline).padding(16)
+            Divider()
+            Form {
+                if room != nil {
+                    Section("Current members") {
+                        if sections.currentMembers.isEmpty {
+                            Text("No members yet.").foregroundStyle(.secondary)
+                        }
+                        ForEach(sections.currentMembers) { profile in
+                            memberRow(profile, member: liveRoom?.members.first { $0.id == profile.id },
+                                      needsCodexAccessReview: codexAccessChanges.contains(profile.id))
+                        }
+                    }
+                }
+                if room == nil { groupDetails }
+                if !sections.availableAgents.isEmpty || room == nil {
+                    Section(room == nil ? "Members" : "Add members") {
+                        ForEach(sections.availableAgents) { profile in
+                            memberRow(profile)
+                        }
+                    }
+                }
+                if room != nil { groupDetails }
+                Section {
+                    Text("The group description, messages, and replies are shared with members’ configured models and computers.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if showsError, let error = taskChats.error {
+                    Text(verbatim: error).font(.caption).foregroundStyle(.red)
+                }
+            }
+            .formStyle(.grouped)
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                Button(saveLabel) {
+                    let accepted = taskChats.save(id: room?.id, title: title, memberIDs: memberIDs,
+                                                   description: groupDescription, reviewMemberRoutes: !codexAccessChanges.isEmpty)
+                    if accepted { dismiss() }
+                    else { showsError = true }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(12)
+        }
+        .frame(width: GroupMemberSheetLayout.width, height: sheetHeight)
+        .modifier(GroupSubscriptionLimits(memberIDs: memberIDs))
+        .sheet(item: $editingMember) { member in
+            TaskChatProfileEditor(roomID: room?.id, member: member,
+                                  config: model.agents.first { $0.id == member.id }?.config)
+        }
+    }
+
+    private var groupDetails: some View {
+        Section {
+            TextField("Name", text: $title)
+            TextField("Group description", text: $groupDescription,
+                      prompt: Text("Purpose and instructions"), axis: .vertical)
+                .lineLimit(3...6)
+            Text("All agents in the group read this description and follow its instructions when they respond.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var selectedCodexAccessChanges: Set<UUID> {
+        guard let room else { return [] }
+        let selectedMembers = Set(memberIDs).intersection(room.members.map(\.id))
+        return Set(model.agents.compactMap { agent in
+            guard selectedMembers.contains(agent.id),
+                  agent.config.codexWorkspaceURL != room.approvedCodexWorkspace(for: agent.id)
+                    || agent.config.localCodexSandboxMode != room.approvedCodexSandboxMode(for: agent.id) else { return nil }
+            return agent.id
+        })
+    }
+
+    private func membership(_ id: UUID) -> Binding<Bool> {
+        Binding(get: { memberIDs.contains(id) }, set: { selected in
+            if selected {
+                if !memberIDs.contains(id) { memberIDs.append(id) }
+            } else {
+                memberIDs.removeAll { $0 == id }
+            }
+            showsError = false
+        })
+    }
+
+    private func memberRow(_ profile: GroupMemberProfile, member: TaskChatMember? = nil,
+                           needsCodexAccessReview: Bool = false) -> some View {
+        let session = model.agents.first { $0.id == profile.id }
+        let isPresented = Binding(get: { presentedProfileID == profile.id }, set: { presented in
+            if presented { presentedProfileID = profile.id }
+            else if presentedProfileID == profile.id { presentedProfileID = nil }
+        })
+        return HStack(alignment: .top, spacing: 12) {
+            Toggle(isOn: membership(profile.id)) {
+                TaskChatMemberLine(profile: profile, session: session,
+                                   needsCodexAccessReview: needsCodexAccessReview)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.checkbox)
+            .disabled(session == nil && !memberIDs.contains(profile.id))
+
+            Button("Profile") { isPresented.wrappedValue.toggle() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .accessibilityLabel(Text("Profile for \(session?.config.name ?? profile.name)"))
+                .popover(isPresented: isPresented, arrowEdge: .trailing) {
+                    TaskChatProfileDetails(row: profile, config: session?.config, member: member) { member in
+                        presentedProfileID = nil
+                        editingMember = member
+                    }
+                }
+        }
+    }
+
+    /// The saved group, not the copy this sheet opened with, so an edited role shows immediately.
+    private var liveRoom: TaskChatRoom? {
+        guard let room else { return nil }
+        return taskChats.rooms.first { $0.id == room.id } ?? room
+    }
+
+    /// The rows the dialog draws: current members, then the agents that can still be added.
+    private var sections: GroupMemberSections {
+        let members = (liveRoom?.members ?? []).map { member in
+            memberProfile(id: member.id, name: member.name, handle: member.handle,
+                          session: model.agents.first { $0.id == member.id }, model: model,
+                          needsCodexAccessReview: selectedCodexAccessChanges.contains(member.id), group: .currentMember)
+        }
+        let currentMemberIDs = Set(room?.members.map(\.id) ?? [])
+        let available = model.agents
+            .filter { !currentMemberIDs.contains($0.id) }
+            .map { memberProfile(id: $0.id, name: $0.config.name, handle: nil, session: $0,
+                                 model: model, group: .available) }
+        return GroupMemberSections(currentMembers: members, available: available)
+    }
+
+    /// Tall enough to show every row and the footer; a long member list scrolls instead.
+    private var sheetHeight: Double {
+        GroupMemberSheetLayout.sheetHeight(for: sections, showsGroupDetails: true, hasError: showsError)
+    }
+}
+
+private struct TaskChatProfileDetails: View {
+    let row: GroupMemberProfile
+    let config: AgentConfig?
+    let member: TaskChatMember?
+    let edit: (TaskChatMember) -> Void
+
+    var body: some View {
+        let summary = config.map {
+            AgentProfiles.summary(for: $0, groupRole: member?.groupRole, handle: member?.handle)
+        }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(verbatim: config?.name ?? row.name).font(.headline)
+                Spacer()
+                if let member {
+                    Button("Edit profile") { edit(member) }
+                }
+            }
+            .padding(16)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(verbatim: row.routeLine)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let summary {
+                        field("Can do", summary.canDo.joined(separator: ", "))
+                        field("Good at", summary.goodAt.joined(separator: ", "))
+                        field("Can access", summary.canAccess.joined(separator: ", "))
+                    }
+                    if let member {
+                        let role = summary?.groupRole.joined(separator: ", ") ?? member.groupRole
+                        field("In this group", role ?? AgentProfileSummary.defaultRole(mention: "@\(member.handle)"))
+                    }
+                    if let summary {
+                        field("Benchmarks", summary.benchmarks ?? "No benchmark results recorded.")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+            }
+        }
+        .frame(width: 420, height: 320)
+    }
+
+    private func field(_ title: LocalizedStringKey, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.subheadline.weight(.semibold))
+            Text(verbatim: value)
+                .font(.callout).foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Edits one member's profile: what it can do, what it is good at, what it can access — and its role
+/// in this group. The general fields belong to the agent (every chat); the role belongs to this group.
+struct TaskChatProfileEditor: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var taskChats: TaskChats
+    @Environment(\.dismiss) private var dismiss
+    let roomID: UUID?
+    let member: TaskChatMember
+    let config: AgentConfig?
+
+    @State private var canDo: String
+    @State private var goodAt: String
+    @State private var canAccess: String
+    @State private var benchmarks: String
+    @State private var groupRole: String
+
+    init(roomID: UUID?, member: TaskChatMember, config: AgentConfig?) {
+        self.roomID = roomID
+        self.member = member
+        self.config = config
+        _canDo = State(initialValue: config?.profile?.canDo ?? "")
+        _goodAt = State(initialValue: config?.profile?.goodAt ?? "")
+        _canAccess = State(initialValue: config?.profile?.canAccess ?? "")
+        _benchmarks = State(initialValue: config?.profile?.benchmarks ?? "")
+        _groupRole = State(initialValue: member.groupRole ?? "")
+    }
+
+    var body: some View {
+        let defaults = config.map(AgentProfiles.defaults(for:)) ?? AgentProfileDefaults()
+        VStack(alignment: .leading, spacing: 0) {
+            Text(verbatim: "Profile of @\(member.handle)")
+                .font(.headline).padding(16)
+            Divider()
+            Form {
+                if config != nil {
+                    Section("About the agent, in every chat") {
+                        profileField("Can do", text: $canDo, fallback: defaults.canDo)
+                        profileField("Good at", text: $goodAt, fallback: defaults.goodAt)
+                        profileField("Can access", text: $canAccess, fallback: defaults.canAccess)
+                    }
+                    Section("Benchmarks") {
+                        TextField("Results", text: $benchmarks,
+                                  prompt: Text("Benchmark, result, tested setup, and source"), axis: .vertical)
+                            .lineLimit(3...6)
+                    }
+                }
+                Section("In this group") {
+                    TextField("Role in this group", text: $groupRole,
+                              prompt: Text(verbatim: AgentProfileSummary.defaultRole(mention: "@\(member.handle)")),
+                              axis: .vertical)
+                        .lineLimit(3...6)
+                    Text("Group assignment uses the agent’s skills, access, and role. Empty capability fields use the agent’s settings.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Save") { save() }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(12)
+        }
+        .frame(width: 560, height: 520)
+    }
+
+    private func profileField(_ title: String, text: Binding<String>, fallback: [String]) -> some View {
+        TextField(title, text: text,
+                  prompt: Text(verbatim: fallback.joined(separator: ", ")), axis: .vertical)
+            .lineLimit(2...4)
+    }
+
+    private func save() {
+        if let session = model.agents.first(where: { $0.id == member.id }) {
+            session.config.profile = AgentProfile(canDo: canDo, goodAt: goodAt, canAccess: canAccess,
+                                                  benchmarks: benchmarks).normalized
+            model.saveAgents()
+        }
+        if let roomID {
+            taskChats.setGroupRole(groupRole, for: member.id, in: roomID)
+        }
+        dismiss()
+    }
+}
+
+private struct TaskChatWorkspaceLabel: View {
+    let folder: URL
+    var showsFullPath = false
+
+    var body: some View {
+        Label {
+            Text(verbatim: showsFullPath ? folder.path : folder.lastPathComponent)
+                .lineLimit(showsFullPath ? nil : 1).truncationMode(.middle)
+        } icon: {
+            Image(systemName: "folder")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .help(folder.path)
+        .accessibilityLabel("Workspace folder \(folder.path)")
+    }
+}
+
+private struct GroupSubscriptionLimits: ViewModifier {
+    @EnvironmentObject private var model: AppModel
+    let memberIDs: [UUID]
+
+    func body(content: Content) -> some View {
+        let routes = model.codexLimitRoutes(for: memberIDs)
+        content.task(id: routes) {
+            // One reading when the group chat opens; later readings come from the members' turns.
+            guard !routes.isEmpty else { return }
+            await model.refreshWeeklyLimits(for: routes)
+        }
+    }
+}
+
+/// Builds the row the dialogs draw for an agent: its route, its folder, and the lines that explain
+/// its Codex access. A member whose agent is gone still gets a row, marked unavailable.
+@MainActor
+private func memberProfile(id: UUID, name: String, handle: String?, session: AgentSession?,
+                           model: AppModel,
+                           needsCodexAccessReview: Bool = false,
+                           group: GroupMemberProfile.Group = .currentMember) -> GroupMemberProfile {
+    var details: [String] = []
+    if let mode = session?.config.localCodexSandboxMode { details.append(mode.title) }
+    if needsCodexAccessReview {
+        details.append("Save to apply this member\u{2019}s Codex access changes in this group.")
+    }
+    let route = session.map { model.memoryRoute(for: $0).displayName } ?? "Agent unavailable"
+    return GroupMemberProfile(id: id, name: name, handle: handle, route: route,
+                              workspace: session?.config.codexWorkspaceURL, details: details, group: group)
+}
+
+private struct TaskChatMemberLine: View {
+    @EnvironmentObject private var model: AppModel
+    let profile: GroupMemberProfile
+    let session: AgentSession?
+    var needsCodexAccessReview = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let session {
+                AgentAvatar(config: session.config, size: 24).accessibilityHidden(true)
+            } else {
+                AgentAvatar(name: profile.name, avatarImage: nil, avatarColor: nil, size: 24).accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(verbatim: session?.config.name ?? profile.name).font(.callout.weight(.medium)).lineLimit(1)
+                    if let session {
+                        AgentComputerBadge(platform: model.computerPlatform(for: session.config))
+                    }
+                    if let session, let limit = model.weeklyLimit(for: session.config) {
+                        TimelineView(.explicit([.distantPast, limit.resetsAt])) { context in
+                            if context.date < limit.resetsAt {
+                                Text("Weekly limit · \(limit.remainingPercent)% left")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .help("Resets \(limit.resetsAt.formatted(date: .abbreviated, time: .shortened))")
+                            }
+                        }
+                        .layoutPriority(1)
+                    }
+                }
+                Text(verbatim: profile.routeLine)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                if let workspace = profile.workspace {
+                    TaskChatWorkspaceLabel(folder: workspace, showsFullPath: needsCodexAccessReview)
+                }
+                ForEach(profile.details, id: \.self) { detail in
+                    Text(verbatim: detail).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
